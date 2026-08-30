@@ -1,0 +1,923 @@
+---
+title: "Predicting Emigration: Model Development"
+author: "Kyzym and Stephan"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(tidymodels)
+library(naniar)
+library(rsample)
+library(randomForest)
+library(missForest)
+library(caret)
+library(VIM)
+library(fastDummies)
+library(mice)
+library(imputeMissings)
+library(keras)
+library("tensorflow")
+library(reticulate)
+library("mi")
+
+load("../data/AB4x_train.Rdata")
+df = train
+```
+
+```{r, eval=FALSE}
+# The neural network section needs keras/tensorflow via reticulate.
+# Point use_python() at your own Python before running it:
+# py_install("keras"); py_install("tensorflow")
+# use_python("/path/to/your/python3")
+```
+
+# Logistic Regression
+
+```{r, cache=TRUE}
+
+doParallel::registerDoParallel(cores = 5)
+
+df = train
+
+set.seed(999) 
+
+data_split <- initial_split(df, prop = 0.8)
+train_data <- training(data_split)
+test_data <- testing(data_split)
+
+variables_with_53_categories <- c()
+
+for (variable in names(train_data)) {
+  unique_values <- unique(train_data[[variable]])
+  num_categories <- length(unique_values)
+  if (num_categories >= 53) {
+    variables_with_53_categories <- c(variables_with_53_categories, variable)
+  }
+}
+
+variables_with_53_categories
+
+df_1 <- train_data %>% 
+  select(-q1, -q2)
+
+df_miss_forest <- missForest(df_1)
+
+df_miss_forest = df_miss_forest$ximp
+
+df_2 = test_data %>% 
+  select(-q1, -q2)
+
+df_miss_forest_test <- missForest(df_2)
+
+df_miss_forest_test = df_miss_forest_test$ximp
+
+
+get_model = function(x) {
+  pull_workflow_fit(x) %>% tidy()
+}
+
+cv_folds =  vfold_cv(df_miss_forest, 
+          v = 5, 
+          strata = emig) 
+
+#df_miss_forest[sapply(df_miss_forest, is.factor)] <- lapply(df_miss_forest[sapply(df_miss_forest, is.factor)], as.character)
+
+df_miss_forest$emig = as.factor(df_miss_forest$emig)
+
+rec_lasso = recipe(emig~., data = df_miss_forest) %>% 
+  step_dummy(all_nominal_predictors(), - all_outcomes()) %>% 
+  step_center(all_numeric_predictors(), - all_outcomes()) %>% 
+  step_scale(all_numeric_predictors(), - all_outcomes()) %>% 
+  step_zv(all_predictors(), - all_outcomes()) %>% 
+  step_corr(all_predictors(), threshold = .90)
+
+rec_lasso %>% 
+  prep() %>% 
+  juice()
+
+log_spec = 
+  logistic_reg() %>%  
+  set_engine(engine = "glm") %>%  
+  set_mode("classification")
+
+wf_lasso_sel =
+  workflow() %>%
+  add_recipe(rec_lasso) %>% 
+  add_model(log_spec)
+
+results_lasso_sel = wf_lasso_sel %>% 
+  fit_resamples(
+    resamples = cv_folds, 
+    metrics = metric_set(roc_auc),
+    control = control_resamples(
+      save_pred = TRUE,
+      extract = get_model)
+    ) 
+
+roc_auc_lasso = results_lasso_sel %>%  
+  collect_metrics() %>% 
+  filter(.metric == "roc_auc") %>% 
+  pull(mean)
+
+final_model = wf_lasso_sel %>% 
+  fit(data = df_miss_forest)
+
+log_aug = augment(final_model, test_data)
+log_auc = log_aug %>% 
+  roc_auc(truth = emig, .pred_Yes)
+
+predictions <- final_model %>% 
+  predict(new_data = test_data, type = "prob")
+
+library(pROC)
+roc_result <- roc(test_data$emig, predictions$.pred_Yes)
+auc(roc_result)
+
+```
+
+# random forest
+
+```{r}
+doParallel::registerDoParallel(cores = 8)
+library(themis)
+#defining the recipe
+tree_rec <- recipe(emig ~ ., data = df_miss_forest) %>%
+  step_zv(all_predictors(), -all_outcomes()) %>% 
+  step_upsample(emig)
+ 
+# setting parameters to be tuned and setting the mode and engine 
+tune_spec <- rand_forest(
+  mtry = tune(),
+  trees = 1250,
+  min_n = tune(),
+) %>%
+  set_mode("classification") %>%
+  set_engine("ranger")
+
+# getting the workflow
+tune_wf <- workflow() %>%
+  add_recipe(tree_rec) %>%
+  add_model(tune_spec)
+
+# generating hyperparamters to tune which were defined earlier. This creates a regular grid which is unlike earlier when i used a latin hypercube
+rf_grid <- grid_regular(
+  mtry(range = c(5, 50)),
+  min_n(range = c(1, 30)),
+  levels = 5
+)
+
+# doing the actual tuning with the cv folds
+regular_res <- tune_grid(
+  tune_wf,
+  resamples = cv_folds,
+  grid = rf_grid
+)
+
+# generating a roc curve plot
+regular_res %>%
+  collect_metrics() %>%
+  filter(.metric == "roc_auc") %>%
+  mutate(min_n = factor(min_n)) %>%
+  ggplot(aes(mtry, mean, color = min_n)) +
+  geom_line(alpha = 0.5, size = 1.5) +
+  geom_point() +
+  labs(y = "AUC")
+
+# getting best auc
+best_auc <- select_best(regular_res, "roc_auc")
+show_best(regular_res, n = 20)
+
+final_rf_model <- tune_spec %>%
+  finalize_model(best_auc) %>% # finalizing the model with the best hyperparameters
+  fit(emig ~ ., data = df_miss_forest)
+
+age_median <- median(train_data$age, na.rm = TRUE)
+# Use these values to fill in missing data in the test set
+test_data$age[is.na(test_data$age)] <- age_median
+
+missing_q1002 <- is.na(test_data$q1002)
+
+# Generate a random sample of "Male" and "Female" of the same length as the number of missing values
+random_genders <- sample(c("Male", "Female"), sum(missing_q1002), replace = TRUE)
+
+# Assign these random genders to the missing values in 'q1002'
+test_data$q1002[missing_q1002] <- random_genders
+
+# Predict on the test data
+test_data = na.omit(test_data)
+predictions <- final_rf_model %>%
+  predict(new_data = test_data, type = "prob")
+
+# Compute ROC curve and AUC
+library(pROC)
+roc_result <- roc(test_data$emig, predictions$.pred_Yes)
+auc_test <- auc(roc_result)
+
+# Print the AUC for the test data
+print(auc_test)
+
+log_aug = augment(final_rf_model, test_data)
+log_auc = log_aug %>% 
+  roc_auc(truth = emig, .pred_Yes)
+
+```
+
+
+# XG Boost
+
+```{r}
+doParallel::registerDoParallel(cores = 5)
+
+#making the recipe
+rec_boosted_forest <- recipe(emig ~ ., data = train.rose) %>%
+  step_dummy(all_nominal_predictors(), -all_outcomes()) %>%
+  step_zv(all_predictors(), -all_outcomes())
+
+# setting the engine and mode and hyperparamters for tuning 
+xgb_spec <- boost_tree(
+  trees = 1250,
+  tree_depth = tune(), min_n = tune(),
+  loss_reduction = tune(),                     
+  sample_size = tune(), mtry = tune(),         
+  learn_rate = tune()                         
+) %>%
+  set_engine("xgboost") %>%
+  set_mode("classification")
+
+# This creates a grid for hyperparameter tuning set to size 50
+xgb_grid <- grid_latin_hypercube(
+  tree_depth(),
+  min_n(),
+  loss_reduction(),
+  sample_size = sample_prop(),
+  finalize(mtry(), train),
+  learn_rate(),
+  size = 50
+)
+
+#defining the workflow
+xgb_wflow <-
+ workflow() %>%
+ add_recipe(rec_boosted_forest) %>% 
+ add_model(xgb_spec)
+
+# this is the actual tuning with the cross validation
+xgb_res <- tune_grid(
+  xgb_wflow,
+  resamples = cv_folds,
+  grid = xgb_grid,
+  control = control_grid(save_pred = TRUE)
+)
+
+# collecting the roc auc and accuracy
+collect_metrics(xgb_res)
+
+# showing the important variables
+xgb_res %>%
+  collect_metrics() %>%
+  filter(.metric == "roc_auc") %>%
+  select(mean, mtry:sample_size) %>%
+  pivot_longer(mtry:sample_size,
+               values_to = "value",
+               names_to = "parameter"
+  ) %>%
+  ggplot(aes(value, mean, color = parameter)) +
+  geom_point(alpha = 0.8, show.legend = FALSE) +
+  facet_wrap(~parameter, scales = "free_x") +
+  labs(x = NULL, y = "AUC")
+
+show_best(xgb_res, "roc_auc")
+
+# extracting the best model
+best_auc <- select_best(xgb_res, "roc_auc")
+best_auc
+df
+# finalizing the workflow with the workflow and best model
+final_xgb_model <- xgb_spec %>%
+  finalize_model(best_auc) %>% # finalizing the model with the best hyperparameters
+  fit(emig ~ ., data = train_data)
+
+# Predict on the test data
+predictions <- final_xgb_model %>%
+  predict(new_data = test_data, type = "prob")
+
+# Compute ROC curve and AUC
+library(pROC)
+roc_result <- roc(test_data$emig, predictions$.pred_Yes)
+auc_test <- auc(roc_result)
+
+# Print the AUC for the test data
+print(auc_test)
+
+```
+
+# neural network
+
+```{r}
+
+library("dataPreparation")
+library(tidyverse)
+library(janitor)
+library(magrittr)
+library(GGally)
+library(caret)
+library(keras)
+library(ROSE)
+library(here)
+
+library(tidyverse)
+library(keras)
+library(fastDummies)
+library(caret)
+library(tensorflow)
+library("kerasR")
+
+rec_lasso = recipe(emig~., data = df_miss_forest) %>% 
+  step_dummy(all_nominal_predictors()) %>% 
+  step_center(all_numeric_predictors(), - all_outcomes()) %>% 
+  step_scale(all_numeric_predictors(), - all_outcomes()) %>% 
+  step_zv(all_predictors(), - all_outcomes()) %>% 
+  step_corr(all_predictors(), threshold = .90)
+
+rec_lasso = recipe(emig~., data = df_miss_forest_test) %>% 
+  step_dummy(all_nominal_predictors()) %>% 
+  step_zv(all_predictors(), -all_outcomes()) %>% 
+  step_center(all_numeric_predictors(), - all_outcomes()) %>% 
+  step_scale(all_numeric_predictors(), - all_outcomes()) %>% 
+  step_corr(all_predictors(), threshold = .90)
+
+
+df_normalized = rec_lasso %>% 
+  prep() %>% 
+  bake(new_data = NULL)
+
+df_normalized_test = rec_lasso %>% 
+  prep() %>% 
+  bake(new_data = NULL)
+
+# Convert data frames to matrices
+df_n_x <- as.matrix(df_normalized[, -which(colnames(df_normalized) == "emig")])
+df_normalized$emig <- as.numeric(df_normalized$emig) - 1
+
+# Convert the outcome variable to a one-hot encoded matrix
+df_n_y <- to_categorical(df_normalized$emig, num_classes = 2)
+
+df_n_x_test = as.matrix(df_normalized_test[, -which(colnames(df_normalized_test) == "emig")])
+
+df_normalized_test$emig <- as.numeric(df_normalized_test$emig) - 1
+
+df_n_y_test = to_categorical(df_normalized_test$emig, num_classes = 2)
+
+# Convert the outcome variable to a one-hot encoded matrix
+df_n_y <- to_categorical(df_normalized$emig, num_classes = 2)
+# Network design
+model <- keras_model_sequential()
+model %>%
+  layer_dense(units = 256, activation = "relu", input_shape =  ncol(df_n_x)) %>% 
+  layer_dropout(rate = 0.4) %>% 
+  layer_dense(units = 75, activation = "relu") %>%
+  layer_dropout(rate = 0.3) %>%
+  layer_dense(units = 2, activation = "sigmoid")
+
+# Network config
+history <- model %>% compile(
+  loss = "binary_crossentropy",
+  optimizer = "adam",
+  metrics = list(AUC = function(y_true, y_pred) { auc(roc(y_true, y_pred)) })
+)
+
+?compile
+# Running our data
+model %>% fit(
+  x = df_n_x, y = df_n_y, 
+  epochs = 10, 
+  batch_size = 5,
+  validation_split = 0.3
+)
+
+# Predict probabilities on the validation set
+y_pred <- model %>% predict(as.matrix(df_n_x), batch_size = 128, verbose = 0)
+
+# Extract positive class probabilities
+y_prob <- y_pred[, 2]
+
+# Calculate ROC curve
+roc_obj <- roc(df_normalized$emig, y_prob)
+
+# Calculate AUC
+auc_value <- auc(roc_obj)
+
+# Print AUC
+print(paste("AUC:", auc_value))
+
+
+
+
+
+# Prepare the training data
+X_train <- df_normalized %>% 
+  select(-emig) %>% 
+  scale()
+df_normalized$emig <- as.numeric(df_normalized$emig) - 1
+Y_train <- to_categorical(df_normalized$emig, num_classes = 2)
+
+# Prepare the test data
+X_test <- df_normalized_test %>% 
+  select(-emig) %>% 
+  scale()
+df_normalized_test$emig <- as.numeric(df_normalized_test$emig) - 1
+Y_test <- to_categorical(df_normalized$emig, num_classes = 2)
+
+# Network design
+model <- keras_model_sequential()
+model %>%
+  # Input layer
+  layer_dense(units = 256, activation = 'relu', input_shape = ncol(X_train)) %>% 
+  layer_dropout(rate = 0.4) %>% 
+  # Hidden layer
+  layer_dense(units = 75, activation = 'relu') %>%
+  # Output layer
+  layer_dropout(rate = 0.3) %>%
+  layer_dense(units = 2, activation = 'sigmoid')
+
+# Network config
+history <- model %>% compile(
+  loss = 'binary_crossentropy',
+  optimizer = 'adam',
+  metrics = c('accuracy')
+)
+
+# Training the model
+model %>% fit(
+  X_train, Y_train, 
+  epochs = 10, 
+  batch_size = 5,
+  validation_split = 0.3
+)
+
+# Predict probabilities on the test set
+y_pred <- model %>% predict(X_test, batch_size = 128, verbose = 0)
+
+# Extract positive class probabilities
+y_prob <- y_pred[, 2]
+
+# Calculate ROC curve
+roc_obj <- roc(df_normalized_test$emig, y_prob)
+
+# Calculate AUC
+auc_value <- auc(roc_obj)
+
+# Print AUC
+print(paste("AUC:", auc_value))
+
+# Model summary
+summary(model)
+```
+# support vector machines
+
+```{r}
+library(kernlab)
+
+sample_size <- 1000  # Adjust this value to your desired sample size
+
+df_sample <- df_miss_forest %>% 
+  sample_n(size = sample_size, replace = FALSE)
+
+num_cores <- 6  # Adjust this value based on the available cores
+
+# Initialize parallel backend
+cl <- makeCluster(num_cores)
+registerDoParallel(cl)
+
+# Define the recipe
+rec <- recipe(emig ~ ., data = df_miss_forest) %>% 
+  step_dummy(all_nominal_predictors(), -all_outcomes()) %>% 
+  step_normalize(all_predictors(), -all_outcomes()) %>% 
+  step_zv(all_predictors(), -all_outcomes()) %>% 
+  step_corr(all_predictors(), threshold = .90)
+
+# Create a model specification for SVM with a linear kernel
+svm_spec <- svm_linear(mode = "classification", engine = "kernlab", cost = tune())
+
+# Define the hyperparameter grid
+grid <- expand.grid(cost = c(0.1, 1, 10))
+
+# Train and tune the SVM model
+parallel_wf <- workflow() %>%
+  add_recipe(rec) %>%
+  add_model(svm_spec) %>%
+  tune_grid(
+    resamples = cv_folds,
+    grid = grid,
+    control = control_grid(verbose = TRUE),
+    id = "parallel"  # Set a unique identifier for parallel processing
+  )
+
+# Collect the performance metrics
+parallel_wf$backend <- "parallel"
+
+# Fit the parallel workflow
+parallel_fit <- fit(parallel_wf, data_train)
+
+# Collect the performance metrics
+svm_results <- collect_metrics(parallel_fit)
+
+# Retrieve the best performing model
+best_model <- select_best(parallel_fit, metric = "roc_auc")
+
+# Fit the best model to the full training set
+final_model <- workflow() %>%
+  add_recipe(rec) %>%
+  add_model(best_model) %>%
+  fit(data_train)
+
+# Predict on the test set
+predictions <- predict(final_model, data_test)
+
+# Stop the parallel backend
+stopCluster(cl)
+
+
+```
+
+```{r}
+
+rec_lasso = recipe(emig~., data = df_miss_forest) %>% 
+  step_dummy(all_nominal_predictors()) %>% 
+  step_center(all_numeric_predictors(), - all_outcomes()) %>% 
+  step_scale(all_numeric_predictors(), - all_outcomes()) %>% 
+  step_zv(all_predictors(), - all_outcomes()) %>% 
+  step_corr(all_predictors(), threshold = .90)
+
+df_normalized = rec_lasso %>% 
+  prep() %>% 
+  bake(new_data = NULL)
+
+rec_lasso_test = recipe(emig~., data = df_miss_forest_test) %>% 
+  step_dummy(all_nominal_predictors()) %>% 
+  step_zv(all_predictors(), -all_outcomes()) %>% 
+  step_center(all_numeric_predictors(), - all_outcomes()) %>% 
+  step_scale(all_numeric_predictors(), - all_outcomes()) %>% 
+  step_corr(all_predictors(), threshold = .90)
+
+df_normalized_test = rec_lasso_test %>% 
+  prep() %>% 
+  bake(new_data = NULL)
+
+library(ROSE)
+
+dfmis %>%
+clean_names() %>% 
+ROSE(emig ~ .,
+     data = .,
+     seed = 999) %$%
+data -> train.rose
+
+cat("#### Train Shape",
+    "\n##### Observations: ",nrow(train.rose),
+    "\n##### Variables: ",ncol(train.rose))
+
+train.rose %>%
+  group_by(emig) %>%
+  summarise(num = n()) %>%
+  ungroup() %>%
+  mutate(total = sum(num),
+         proportion = num/total)
+
+
+rec_lasso = recipe(emig~., data = train.rose) %>% 
+  step_dummy(all_nominal_predictors(), - all_outcomes()) %>% 
+  step_center(all_numeric_predictors(), - all_outcomes()) %>% 
+  step_scale(all_numeric_predictors(), - all_outcomes()) %>% 
+  step_zv(all_predictors(), - all_outcomes()) %>% 
+  step_corr(all_predictors(), threshold = .90)
+
+rec_lasso %>% 
+  prep() %>% 
+  juice()
+
+log_spec = 
+  logistic_reg() %>%  
+  set_engine(engine = "glm") %>%  
+  set_mode("classification")
+
+wf_lasso_sel =
+  workflow() %>%
+  add_recipe(rec_lasso) %>% 
+  add_model(log_spec)
+
+results_lasso_sel = wf_lasso_sel %>% 
+  fit_resamples(
+    resamples = cv_folds, 
+    metrics = metric_set(yardstick::roc_auc),
+    control = control_resamples(
+      save_pred = TRUE,
+      extract = get_model)
+    ) 
+
+roc_auc_lasso = results_lasso_sel %>%  
+  collect_metrics() %>% 
+  filter(.metric == "roc_auc") %>% 
+  pull(mean)
+
+final_model = wf_lasso_sel %>% 
+  fit(data = df_miss_forest)
+
+log_aug = augment(final_model, test_data)
+log_auc = log_aug %>% 
+  roc_auc(truth = emig, .pred_Yes)
+
+predictions <- final_model %>% 
+  predict(new_data = test_data, type = "prob")
+
+library(pROC)
+roc_result <- roc(test_data$emig, predictions$.pred_Yes)
+auc(roc_result)
+```
+
+
+```{r}
+library(tidyverse)
+library(tidymodels)
+library(naniar)
+library(rsample)
+library(randomForest)
+library(missForest)
+library(caret)
+library(VIM)
+library(fastDummies)
+library(mice)
+library(imputeMissings)
+library(ROSE)
+library(pROC)
+library(themis)
+library(glmnet)
+
+load("../data/AB4x_train.Rdata")
+df = train
+
+```
+
+# Imputation
+
+```{r}
+
+set.seed(999) 
+
+data_split <- initial_split(df, prop = 0.75)
+train_data <- training(data_split)
+test_data <- testing(data_split)
+
+variables_with_53_categories <- c()
+
+for (variable in names(train_data)) {
+  unique_values <- unique(train_data[[variable]])
+  num_categories <- length(unique_values)
+  if (num_categories >= 53) {
+    variables_with_53_categories <- c(variables_with_53_categories, variable)
+  }
+}
+
+variables_with_53_categories
+df_1 <- train_data %>% 
+  select(-q1, -q2)
+
+df_miss_forest_train <- missForest(df_1)
+
+df_miss_forest_train = df_miss_forest_train$ximp
+
+df_miss_forest_train$q1 = train_data$q1
+df_miss_forest_train$q2 = train_data$q2
+
+library(tidymodels)
+library(dplyr)
+
+
+# First, install and load the necessary libraries
+install.packages("mice")
+install.packages("parallel")
+library(mice)
+library(parallel)
+
+# Assuming that train_data is your dataset
+
+# Step 1: Set up the parallel backend
+# Determine the number of cores
+no_cores <- detectCores()  # leave one core free
+
+# Start a cluster with the desired number of cores
+cl <- makeCluster(no_cores)
+
+imputed_data <- mice(train_data, m = 1, maxit = 1, method = 'rf', cluster = cl)
+
+stopCluster(cl)
+
+chosen_data <- complete(imputed_data, 1)
+
+# Now chosen_data is your original dataset with missing values filled in.
+
+df_2 = test_data %>% 
+  select(-q1, -q2)
+
+df_miss_forest_test <- missForest(df_2)
+
+df_miss_forest_test = df_miss_forest_test$ximp
+
+df_miss_forest_test$q1 = test_data$q1
+df_miss_forest_test$q2 = test_data$q2
+
+bin_variables <- function(x) {
+  if(is.factor(x) && length(levels(x)) == 5) {
+    x <- as.numeric(x) # convert factor to numeric
+    # Binning logic: 1 and 2 into one bin, 3 stays as it is, 4 and 5 into one bin
+    x <- cut(x, breaks = c(-Inf, 2.5, 3.5, Inf), labels = c(1, 2, 3))
+  }
+  x
+}
+
+bin_variables_7 <- function(x) {
+  if(is.factor(x) && length(levels(x)) == 7) {
+    x <- as.numeric(x) # convert factor to numeric
+    # Binning logic: 1 and 2 into one bin, 3 stays as it is, 4 and 5 into one bin
+    x <- cut(x, breaks = c(-Inf, 2.5, 5.5, Inf), labels = c(1, 2, 3))
+  }
+  x
+}
+
+# Apply the function to each column
+df_binned_trained <- df_miss_forest_train %>% mutate_all(~bin_variables(.))
+df_binned_tested <- df_miss_forest_test %>% mutate_all(~bin_variables(.))
+
+df_binned_trained <- df_miss_forest_train %>% mutate_all(~bin_variables_7(.))
+df_binned_tested <- df_miss_forest_test %>% mutate_all(~bin_variables_7(.))
+
+```
+
+# ROSE
+
+```{r}
+library(magrittr)
+library(ROSE)
+library(janitor)
+df_binned_trained %>%
+clean_names() %>% 
+ROSE(emig ~ .,
+     data = .,
+     seed = 999) %$%
+data -> df_binned_trained
+cat("#### Train Shape",
+    "\n##### Observations: ",nrow(df_binned_trained),
+    "\n##### Variables: ",ncol(df_binned_trained))
+
+df_binned_trained %>%
+  group_by(emig) %>%
+  summarise(num = n()) %>%
+  ungroup() %>%
+  mutate(total = sum(num),
+         proportion = num/total)
+
+train_data$q1002_isNA <- as.integer(is.na(train_data$q1002))
+df_miss_forest_train$q1002_isNA = train_data$q1002_isNA
+
+test_data$q1002_isNA <- as.integer(is.na(df_miss_forest_test$q1002))
+df_miss_forest_test$q1002_isNA = test_data$q1002_isNA
+
+```
+
+# Logistic Regression
+
+```{r}
+get_model = function(x) {
+  pull_workflow_fit(x) %>% tidy()
+}
+
+cv_folds =  vfold_cv(df_binned_trained, 
+          v = 5) 
+
+rec_lasso = recipe(emig ~ ., data = df_binned_trained) %>% 
+  step_dummy(all_nominal_predictors(), - all_outcomes()) %>% 
+  step_zv(all_predictors(), - all_outcomes()) %>% 
+  step_center(all_numeric_predictors(), - all_outcomes()) %>% 
+  step_scale(all_numeric_predictors(), - all_outcomes()) %>% 
+  step_corr(all_predictors(), threshold = .90)
+
+log_spec = 
+  logistic_reg() %>%  
+  set_engine(engine = "glm") %>%  
+  set_mode("classification")
+
+wf_lasso_sel =
+  workflow() %>%
+  add_recipe(rec_lasso) %>% 
+  add_model(log_spec)
+
+results_lasso_sel = wf_lasso_sel %>% 
+  fit_resamples(
+    resamples = cv_folds, 
+    metrics = metric_set(roc_auc),
+    control = control_resamples(
+      save_pred = TRUE,
+      extract = get_model)
+    ) 
+
+roc_auc_lasso = results_lasso_sel %>%  
+  collect_metrics() %>% 
+  filter(.metric == "roc_auc") %>% 
+  pull(mean)
+
+final_model = wf_lasso_sel %>% 
+  fit(data = df_binned_trained)
+
+log_aug = augment(final_model, df_binned_tested)
+log_auc = log_aug %>% 
+  roc_auc(truth = emig, .pred_Yes)
+
+predictions <- final_model %>% 
+  predict(new_data = df_binned_tested, type = "prob")
+
+roc_result <- roc(test_data$emig, predictions$.pred_Yes)
+auc(roc_result)
+
+```
+
+# Random Forest
+
+```{r}
+
+tree_rec <- recipe(emig ~ ., data = df_binned_trained) %>%
+  step_zv(all_predictors(), -all_outcomes())
+
+# setting parameters to be tuned and setting the mode and engine 
+tune_spec <- rand_forest(
+  mtry = tune(),
+  trees = 1250,
+  min_n = tune(),
+) %>%
+  set_mode("classification") %>%
+  set_engine("ranger")
+
+# getting the workflow
+tune_wf <- workflow() %>%
+  add_recipe(tree_rec) %>%
+  add_model(tune_spec)
+
+# generating hyperparamters to tune which were defined earlier. This creates a regular grid which is unlike earlier when i used a latin hypercube
+rf_grid <- grid_regular(
+  mtry(range = c(5, 50)),
+  min_n(range = c(1, 30)),
+  levels = 5
+)
+
+# doing the actual tuning with the cv folds
+regular_res <- tune_grid(
+  tune_wf,
+  resamples = cv_folds,
+  grid = rf_grid
+)
+
+# generating a roc curve plot
+regular_res %>%
+  collect_metrics() %>%
+  filter(.metric == "roc_auc") %>%
+  mutate(min_n = factor(min_n)) %>%
+  ggplot(aes(mtry, mean, color = min_n)) +
+  geom_line(alpha = 0.5, size = 1.5) +
+  geom_point() +
+  labs(y = "AUC")
+
+# getting best auc
+best_auc <- select_best(regular_res, "roc_auc")
+show_best(regular_res, n = 20)
+
+final_rf_model <- tune_spec %>%
+  finalize_model(best_auc) %>% # finalizing the model with the best hyperparameters
+  fit(emig ~ ., data = df_binned_trained)
+
+# Predict on the test data
+predictions <- final_rf_model %>%
+  predict(new_data = df_binned_tested, type = "prob")
+
+# Compute ROC curve and AUC
+roc_result <- roc(df_binned_tested$emig, predictions$.pred_Yes)
+auc_test <- auc(roc_result)
+
+# Print the AUC for the test data
+print(auc_test)
+
+log_aug = augment(final_rf_model, df_binned_tested)
+log_auc = log_aug %>% 
+  roc_auc(truth = emig, .pred_Yes)
+
+```
+
+
+
+
+
+
+
+
+
+
